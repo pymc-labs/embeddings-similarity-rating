@@ -100,7 +100,7 @@ contexts = [{"respondent": "A frequent buyer"}, {"respondent": "A first-time buy
 pmfs = rater.get_decision_model_pmfs("mean", contexts, UniformModel())
 ```
 
-The [Vercel AI Gateway example](examples/vercel_ai_gateway_decision_model.py) makes one request per context per reference set. Your own adapter controls request grouping and concurrency.
+The [Gemini API example](examples/gemini_decision_model.py) makes one request per context per reference set. Your own adapter controls request grouping and concurrency.
 
 If a provider can score multiple questions separately over shared input, you can collect all products for one respondent in one request. For example, eight products and six reference sets require 48 score questions. Arrange the answers into six arrays, one per set, with a row per respondent–product pair in the same order. Pass the arrays to `get_score_pmfs("mean", probabilities_by_set)`. Even when questions cannot see each other's answers, showing other products in the shared input can change ratings.
 

@@ -1,15 +1,12 @@
 """
-This example DecisionModel calls a decision model through the Vercel AI Gateway.
+This example DecisionModel calls Gemini Decision 2 through the Gemini API.
 
 This is one way to plug a decision model into ``ResponseRater.get_decision_model_pmfs``.
 Any model that returns a probability for each level works. Replace this class with your own.
 It adds no dependencies beyond this package and the standard library. Set
-``AI_GATEWAY_API_KEY`` before running it. Set ``DECISION_MODEL_ID`` to try another
-gateway decision model. The default is ``google/gemini-decision-2``.
+``GEMINI_API_KEY`` before running it.
 
-The request follows the gateway's decision model API as the AI SDK sends it
-(``@ai-sdk/gateway``, ``experimental_decide``). Check the AI Gateway documentation
-for the current model IDs, pricing and data retention options.
+Check the Gemini API documentation for the current model IDs, pricing and data use terms.
 """
 
 import json
@@ -21,17 +18,16 @@ import polars as po
 
 from semantic_similarity_rating import ResponseRater
 
-GATEWAY_URL = "https://ai-gateway.vercel.sh/v4/ai/decision-model"
+DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 
 
-class GatewayDecisionModel:
-    """Ask a gateway decision model to score a respondent's reply on ordered levels."""
+class GeminiDecisionModel:
+    """Ask a Gemini decision model to score a respondent's reply on ordered levels."""
 
-    def __init__(self, model_id, survey_question, api_key=None, provider_options=None):
-        self.model_id = model_id
+    def __init__(self, survey_question, model_id="gemini-decision-2", api_key=None):
         self.survey_question = survey_question
-        self.api_key = api_key or os.environ["AI_GATEWAY_API_KEY"]
-        self.provider_options = provider_options
+        self.model_id = model_id
+        self.api_key = api_key or os.environ["GEMINI_API_KEY"]
 
     def score_probabilities(self, contexts, levels):
         # Score answers key each level's probability by its index, from "0" (lowest).
@@ -67,27 +63,22 @@ class GatewayDecisionModel:
                 or total == 0
                 or abs(total - 1) > 0.005 * len(keys) + 1e-12
             ):
-                raise ValueError("The gateway returned invalid score probabilities.")
+                raise ValueError("The model returned invalid score probabilities.")
             rows.append(row / total)
         return np.asarray(rows).reshape(len(rows), len(levels))
 
     def _decide(self, state, questions):
         body = {
-            "stateParts": [{"type": "json", "value": state}],
+            "model": self.model_id,
+            "input": json.dumps(state),
             "questions": questions,
         }
-        if self.provider_options:
-            body["providerOptions"] = self.provider_options
         request = urllib.request.Request(
-            GATEWAY_URL,
+            DECISIONS_URL,
             data=json.dumps(body).encode(),
             headers={
-                "Authorization": f"Bearer {self.api_key}",
+                "x-goog-api-key": self.api_key,
                 "Content-Type": "application/json",
-                "ai-gateway-protocol-version": "0.0.1",
-                "ai-gateway-auth-method": "api-key",
-                "ai-decision-model-specification-version": "4",
-                "ai-model-id": self.model_id,
             },
         )
         with urllib.request.urlopen(request, timeout=120) as response:
@@ -107,11 +98,7 @@ if __name__ == "__main__":
             {"id": ["set1"] * 5, "int_response": [1, 2, 3, 4, 5], "sentence": sentences}
         )
     )
-    model = GatewayDecisionModel(
-        model_id=os.environ.get("DECISION_MODEL_ID", "google/gemini-decision-2"),
-        survey_question="How likely are you to purchase the product?",
-        provider_options={"gateway": {"zeroDataRetention": True}},
-    )
+    model = GeminiDecisionModel("How likely are you to purchase the product?")
     contexts = [
         {
             "respondent": "A 34-year-old runner who drinks a protein shake after most workouts and avoids added sugar.",
