@@ -59,9 +59,12 @@ def _assert_reference_sentence_dataframe_structure(df, embeddings_column=None):
         assert all([i + 1 == r for i, r in enumerate(sorted(int_resps))])
 
 
-def _validate_kernel_settings(temperature, epsilon):
-    if not np.isfinite(temperature) or temperature < 0:
-        raise ValueError("temperature must be finite and non-negative.")
+def _validate_temperature(temperature):
+    if np.isnan(temperature) or temperature < 0:
+        raise ValueError("temperature must be non-negative and not NaN.")
+
+
+def _validate_epsilon(epsilon):
     if not np.isfinite(epsilon) or epsilon < 0:
         raise ValueError("epsilon must be finite and non-negative.")
 
@@ -82,7 +85,14 @@ class DecisionModel(Protocol):
     def score_probabilities(
         self, contexts: Sequence[Any], levels: list[str]
     ) -> np.ndarray:
-        """Return an array of shape ``(len(contexts), len(levels))`` whose rows sum to one."""
+        """
+        Return an array of shape ``(len(contexts), len(levels))`` whose rows sum to one.
+
+        Rows must follow the order of ``contexts``, and columns must follow the
+        order of ``levels``, from lowest to highest. If your provider returns the
+        levels in another order, reorder them first. The package cannot check
+        either order.
+        """
         ...
 
 
@@ -344,20 +354,19 @@ class ResponseRater:
             pmfs = compute.scale_pmfs(pmfs, temperature)
         return pmfs
 
-    def get_anchor_kernel(self, reference_set_id, temperature=1.0, epsilon=0.0):
+    def get_anchor_kernel(self, reference_set_id, *, epsilon=0.0):
         """
         Score each reference sentence of a set as if it were a response.
 
         Row ``j`` is the PMF that SSR returns for a response equal to reference
         sentence ``j``. The kernel depends only on the reference sentences, their
-        embeddings and the SSR settings, never on survey responses.
+        embeddings and ``epsilon``, never on survey responses. No temperature is
+        applied, because :meth:`get_score_pmfs` scales after weighting the rows.
 
         Parameters
         ----------
         reference_set_id : str
             ID of the reference set.
-        temperature : float, default 1.0
-            Temperature for ``scale_pmfs``, as in :meth:`get_response_pmfs`.
         epsilon : float, default 0.0
             Regularization, as in :meth:`get_response_pmfs`.
 
@@ -368,10 +377,10 @@ class ResponseRater:
         Raises
         ------
         ValueError
-            If temperature or epsilon is negative or non-finite, or the reference
-            embeddings do not define a valid PMF for every sentence.
+            If epsilon is negative or non-finite, or the reference embeddings do
+            not define a valid PMF for every sentence.
         """
-        _validate_kernel_settings(temperature, epsilon)
+        _validate_epsilon(epsilon)
         M = self.reference_matrices[reference_set_id]
         with np.errstate(divide="ignore", invalid="ignore"):
             kernel = compute.response_embeddings_to_pmf(M.T, M, epsilon)
@@ -380,20 +389,18 @@ class ResponseRater:
                 f"Cannot compute a valid anchor kernel for set {reference_set_id!r}. "
                 "Check for zero or indistinguishable reference embeddings."
             )
-        if temperature != 1.0:
-            kernel = compute.scale_pmfs(kernel, temperature)
         return kernel
 
     def get_score_pmfs(
         self, reference_set_id, score_probabilities, temperature=1.0, epsilon=0.0
     ):
         """
-        Convert probabilities over reference sentences into SSR PMFs.
+        Convert probabilities over reference sentences into PMFs over the Likert scale.
 
         For one reference set, the unscaled PMF is the weighted average of
         the anchor kernel's rows.
 
-        ``pmf = score_probabilities @ get_anchor_kernel(reference_set_id)``
+        ``pmf = score_probabilities @ get_anchor_kernel(reference_set_id, epsilon=epsilon)``
 
         For a single set, putting all probability on sentence j gives the same PMF
         as scoring that sentence with :meth:`get_response_pmfs`. With ``'mean'``,
@@ -406,9 +413,10 @@ class ResponseRater:
             ID of the reference set, or ``'mean'`` to average over all sets.
         score_probabilities : numpy.ndarray or Mapping
             For one set: array of shape ``(n_responses, n_likert_points)`` whose
-            columns are the set's sentences as levels, in ``int_response`` order. For ``'mean'``: a
-            mapping from every reference set ID to such an array, all with the
-            same number of rows.
+            columns are the set's sentences as levels, in ``int_response`` order,
+            lowest first. The package cannot check the column order. For ``'mean'``:
+            a mapping from every reference set ID to such an array, all with the
+            same number of rows in the same order.
         temperature : float, default 1.0
             Temperature for ``scale_pmfs``, applied after any averaging.
         epsilon : float, default 0.0
@@ -424,8 +432,8 @@ class ResponseRater:
             If a probability array has the wrong shape, negative or non-finite
             values, or rows that do not sum to one, or if ``'mean'`` input does not
             cover exactly the reference sets or has arrays with different row counts.
-            Invalid settings or embeddings raise the same errors as
-            :meth:`get_anchor_kernel`.
+            Also if temperature is negative or NaN. An invalid epsilon or invalid
+            embeddings raise the same errors as :meth:`get_anchor_kernel`.
         """
         if isinstance(reference_set_id, str) and reference_set_id.lower() == "mean":
             if not isinstance(score_probabilities, Mapping) or set(
@@ -452,7 +460,8 @@ class ResponseRater:
         self, set_ids, probabilities_for, temperature, epsilon, *, n_contexts=None
     ):
         """Score each answer before the next call can reuse its output buffer."""
-        _validate_kernel_settings(temperature, epsilon)
+        _validate_temperature(temperature)
+        _validate_epsilon(epsilon)
         if not set_ids:
             raise ValueError("At least one reference set is required.")
 
@@ -537,7 +546,7 @@ class ResponseRater:
             ``contexts`` is a string or bytes.
         ValueError
             If the model returns a number of rows other than ``len(contexts)``, or
-            probabilities that :meth:`get_score_pmfs` rejects.
+            probabilities or settings that :meth:`get_score_pmfs` rejects.
         """
         if not isinstance(model, DecisionModel) or not callable(
             model.score_probabilities

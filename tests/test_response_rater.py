@@ -278,9 +278,10 @@ class TestScorePmfs:
             "set1", np.eye(LIKERT_SCALE_SIZE), temperature, epsilon
         )
         assert np.allclose(certain, expected)
-        assert np.allclose(
-            rater.get_anchor_kernel("set1", temperature, epsilon), expected
+        unscaled = rater.get_response_pmfs(
+            "set1", self._sentence_embeddings(), epsilon=epsilon
         )
+        assert np.allclose(rater.get_anchor_kernel("set1", epsilon=epsilon), unscaled)
 
     def test_mean_scales_after_mixing_levels_and_averaging_sets(self):
         rater = self._rater(num_sets=2)
@@ -299,6 +300,21 @@ class TestScorePmfs:
         rater = self._rater()
         pmfs = rater.get_score_pmfs("set1", [[0.2] * 5], temperature=0.0001)
         assert_valid_pmf(pmfs, expected_rows=1)
+
+    def test_infinite_temperature_is_uniform_like_response_pmfs(self):
+        """One-hot levels with zero epsilon leave zeros in the PMFs before scaling."""
+        rater = self._rater(num_sets=2)
+        uniform = np.full((LIKERT_SCALE_SIZE, LIKERT_SCALE_SIZE), 0.2)
+        responses = self._sentence_embeddings()
+        one_hot = np.eye(LIKERT_SCALE_SIZE)
+        for set_id, probs in [
+            ("set1", one_hot),
+            ("mean", {"set1": one_hot, "set2": one_hot}),
+        ]:
+            expected = rater.get_response_pmfs(set_id, responses, temperature=np.inf)
+            pmfs = rater.get_score_pmfs(set_id, probs, temperature=np.inf)
+            np.testing.assert_allclose(expected, uniform)
+            np.testing.assert_allclose(pmfs, uniform)
 
     def test_close_float32_anchors_match_direct_and_cached_scoring(self):
         rater = self._rater()
