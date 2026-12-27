@@ -5,8 +5,11 @@ Tests for compute module - focused on mathematical properties and behavior.
 import numpy as np
 import pytest
 from semantic_similarity_rating.compute import (
+    precompute_similarity_stats,
     scale_pmf,
+    scale_pmfs,
     response_embeddings_to_pmf,
+    similarities_to_pmf,
 )
 
 # Test constants
@@ -70,6 +73,13 @@ class TestScalePMF:
         capped = scale_pmf(pmf, temperature=100.0, max_temp=5.0)
         expected = scale_pmf(pmf, temperature=5.0)
         assert np.allclose(capped, expected)
+
+    def test_low_temperature_preserves_ties_and_uniform_rows(self):
+        pmfs = np.array([[0.4, 0.4, 0.1, 0.1], [0.25] * 4], dtype=np.float32)
+        expected = np.array([[0.5, 0.5, 0, 0], [0.25] * 4])
+        np.testing.assert_allclose(scale_pmfs(pmfs, 0.001), expected)
+        for row, target in zip(pmfs, expected):
+            np.testing.assert_allclose(scale_pmf(row, 0.001), target)
 
 
 class TestEmbeddingsToPMF:
@@ -197,6 +207,27 @@ class TestEdgeCases:
 
 class TestNumericalStability:
     """Test numerical stability and precision."""
+
+    @pytest.mark.parametrize("epsilon", [0.0, 0.001])
+    def test_close_float32_similarities_normalize_with_or_without_cache(self, epsilon):
+        cos = np.array(
+            [
+                [0.97, 0.971, 0.972, 0.973, 0.974],
+                [0.8, 0.8, 0.8, 0.8, 0.8000001],
+            ],
+            dtype=np.float32,
+        )
+        weights = cos.astype(np.float64) - cos.min(axis=1, keepdims=True)
+        weights[:, 0] += epsilon
+        expected = weights / weights.sum(axis=1, keepdims=True)
+        stats = precompute_similarity_stats(cos)
+        legacy = {k: stats[k] for k in ("cos", "cos_min", "cos_sum", "min_indices")}
+
+        for source in (cos, stats, legacy):
+            result = similarities_to_pmf(source, epsilon)
+            assert result.dtype == np.float32
+            np.testing.assert_allclose(result, expected, rtol=2e-7)
+            np.testing.assert_allclose(result.sum(axis=1), 1.0, rtol=2e-7)
 
     def test_large_embeddings(self):
         """Should handle large embedding values without numerical issues."""

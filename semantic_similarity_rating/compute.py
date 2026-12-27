@@ -16,6 +16,15 @@ distributions.
 import numpy as np
 
 
+def _scale_by_power(pmfs, temperature, *, axis):
+    if 0 < temperature < 1:
+        # The common factor cancels on normalization. Keeping the largest
+        # weight at one prevents every weight from underflowing to zero.
+        pmfs = pmfs / np.max(pmfs, axis=axis, keepdims=True)
+    hist = pmfs ** (1 / temperature)
+    return hist / hist.sum(axis=axis, keepdims=True)
+
+
 def scale_pmf(pmf, temperature, max_temp=np.inf):
     """
     Scale a PMF using temperature scaling.
@@ -47,11 +56,7 @@ def scale_pmf(pmf, temperature, max_temp=np.inf):
             new_pmf = np.zeros_like(pmf)
             new_pmf[np.argmax(pmf)] = 1.0
             return new_pmf
-    elif temperature > max_temp:
-        hist = pmf ** (1 / max_temp)
-    else:
-        hist = pmf ** (1 / temperature)
-    return hist / hist.sum()
+    return _scale_by_power(pmf, min(temperature, max_temp), axis=None)
 
 
 def scale_pmfs(pmfs, temperature, max_temp=np.inf):
@@ -89,9 +94,7 @@ def scale_pmfs(pmfs, temperature, max_temp=np.inf):
         out[uniform_rows] = pmfs[uniform_rows]
         return out
 
-    t = min(temperature, max_temp)
-    hist = pmfs ** (1 / t)
-    return hist / hist.sum(axis=1, keepdims=True)
+    return _scale_by_power(pmfs, min(temperature, max_temp), axis=1)
 
 
 def cosine_similarity_matrix(matrix_responses, matrix_likert_sentences):
@@ -148,13 +151,16 @@ def precompute_similarity_stats(cos):
     -------
     dict
         Keys: ``cos`` (the input), ``cos_min`` (shape (n, 1)),
-        ``cos_sum`` (shape (n, 1)), ``min_indices`` (shape (n,)).
+        ``cos_sum`` and ``shifted_sum`` (shape (n, 1)), ``min_indices`` (shape (n,)).
+        ``shifted_sum`` sums each row after subtracting its minimum.
     """
     cos = np.asarray(cos)
+    cos_min = cos.min(axis=1, keepdims=True)
     return {
         "cos": cos,
-        "cos_min": cos.min(axis=1, keepdims=True),
+        "cos_min": cos_min,
         "cos_sum": cos.sum(axis=1, keepdims=True),
+        "shifted_sum": (cos - cos_min).sum(axis=1, keepdims=True),
         "min_indices": np.argmin(cos, axis=1),
     }
 
@@ -182,28 +188,29 @@ def similarities_to_pmf(similarities, epsilon=0.0):
     if isinstance(similarities, dict):
         cos = similarities["cos"]
         cos_min = similarities["cos_min"]
-        cos_sum = similarities["cos_sum"]
+        shifted_sum = similarities.get("shifted_sum")  # Absent in older caches.
         min_indices = similarities["min_indices"]
     else:
         cos = np.asarray(similarities)
         if cos.shape[0] == 0:
             return np.empty_like(cos)
         cos_min = cos.min(axis=1, keepdims=True)
-        cos_sum = cos.sum(axis=1, keepdims=True)
+        shifted_sum = None
         min_indices = None  # Computed lazily if epsilon > 0.
 
     if cos.shape[0] == 0:
         return np.empty_like(cos)
 
     numerator = cos - cos_min
+    # Summing the differences avoids cancellation when similarities are close.
+    if shifted_sum is None:
+        shifted_sum = numerator.sum(axis=1, keepdims=True)
     if epsilon > 0:
         if min_indices is None:
             min_indices = np.argmin(cos, axis=1)
         numerator[np.arange(cos.shape[0]), min_indices] += epsilon
 
-    n_likert_points = cos.shape[1]
-    denominator = cos_sum - n_likert_points * cos_min + epsilon
-    return numerator / denominator
+    return numerator / (shifted_sum + epsilon)
 
 
 def response_embeddings_to_pmf(matrix_responses, matrix_likert_sentences, epsilon=0.0):

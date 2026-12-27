@@ -12,6 +12,9 @@ The module is particularly useful for analyzing Likert scale responses from LLMs
 by comparing their text against reference sentence text using semantic embeddings.
 """
 
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol, runtime_checkable
+
 import numpy as np
 import polars as po
 from sentence_transformers import SentenceTransformer
@@ -54,6 +57,43 @@ def _assert_reference_sentence_dataframe_structure(df, embeddings_column=None):
     for i, int_resps in zip(agg["id"], agg["int_response"]):
         assert len(int_resps) == 5
         assert all([i + 1 == r for i, r in enumerate(sorted(int_resps))])
+
+
+def _validate_temperature(temperature):
+    if np.isnan(temperature) or temperature < 0:
+        raise ValueError("temperature must be non-negative and not NaN.")
+
+
+def _validate_epsilon(epsilon):
+    if not np.isfinite(epsilon) or epsilon < 0:
+        raise ValueError("epsilon must be finite and non-negative.")
+
+
+@runtime_checkable
+class DecisionModel(Protocol):
+    """
+    A DecisionModel returns probabilities over ordered levels.
+
+    Implement ``score_probabilities`` with any model and prompt.
+    Each context is whatever your model needs for one respondent, for example a
+    respondent profile, a product description and the survey question. The levels
+    are one set's reference sentences, from lowest to highest. Ask the model which
+    level this respondent's reply would match, for example with a score question
+    that uses the levels as its rubric.
+    """
+
+    def score_probabilities(
+        self, contexts: Sequence[Any], levels: list[str]
+    ) -> np.ndarray:
+        """
+        Return an array of shape ``(len(contexts), len(levels))`` whose rows sum to one.
+
+        Rows must follow the order of ``contexts``, and columns must follow the
+        order of ``levels``, from lowest to highest. If your provider returns the
+        levels in another order, reorder them first. The package cannot check
+        either order.
+        """
+        ...
 
 
 class ResponseRater:
@@ -252,8 +292,8 @@ class ResponseRater:
         dict
             Maps reference-set id (str) to a stats dict from
             :func:`compute.precompute_similarity_stats`. Keys in the dict are
-            ``cos`` (``(n, 5)``), ``cos_min`` (``(n, 1)``), ``cos_sum`` (``(n, 1)``),
-            and ``min_indices`` (``(n,)``).
+            ``cos`` (``(n, 5)``), ``cos_min``, ``cos_sum`` and ``shifted_sum`` (each
+            ``(n, 1)``), and ``min_indices`` (``(n,)``).
         """
         if self.embedding_mode:
             if not isinstance(llm_responses, np.ndarray):
@@ -313,6 +353,221 @@ class ResponseRater:
         if temperature != 1.0:
             pmfs = compute.scale_pmfs(pmfs, temperature)
         return pmfs
+
+    def get_anchor_kernel(self, reference_set_id, *, epsilon=0.0):
+        """
+        Score each reference sentence of a set as if it were a response.
+
+        Row ``j`` is the PMF that SSR returns for a response equal to reference
+        sentence ``j``. The kernel depends only on the reference sentences, their
+        embeddings and ``epsilon``, never on survey responses. No temperature is
+        applied, because :meth:`get_score_pmfs` scales after weighting the rows.
+
+        Parameters
+        ----------
+        reference_set_id : str
+            ID of the reference set.
+        epsilon : float, default 0.0
+            Regularization, as in :meth:`get_response_pmfs`.
+
+        Returns
+        -------
+        numpy.ndarray, shape (n_likert_points, n_likert_points)
+
+        Raises
+        ------
+        ValueError
+            If epsilon is negative or non-finite, or the reference embeddings do
+            not define a valid PMF for every sentence.
+        """
+        _validate_epsilon(epsilon)
+        M = self.reference_matrices[reference_set_id]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            kernel = compute.response_embeddings_to_pmf(M.T, M, epsilon)
+        if not np.isfinite(kernel).all() or not np.allclose(kernel.sum(axis=1), 1.0):
+            raise ValueError(
+                f"Cannot compute a valid anchor kernel for set {reference_set_id!r}. "
+                "Check for zero or indistinguishable reference embeddings."
+            )
+        return kernel
+
+    def get_score_pmfs(
+        self, reference_set_id, score_probabilities, temperature=1.0, epsilon=0.0
+    ):
+        """
+        Convert probabilities over reference sentences into PMFs over the Likert scale.
+
+        For one reference set, the unscaled PMF is the weighted average of
+        the anchor kernel's rows.
+
+        ``pmf = score_probabilities @ get_anchor_kernel(reference_set_id, epsilon=epsilon)``
+
+        For a single set, putting all probability on sentence j gives the same PMF
+        as scoring that sentence with :meth:`get_response_pmfs`. With ``'mean'``,
+        each set uses its own sentences. The per-set PMFs are averaged before
+        applying temperature scaling once, as in :meth:`get_response_pmfs`.
+
+        Parameters
+        ----------
+        reference_set_id : str
+            ID of the reference set, or ``'mean'`` to average over all sets.
+        score_probabilities : numpy.ndarray or Mapping
+            For one set: array of shape ``(n_responses, n_likert_points)`` whose
+            columns are the set's sentences as levels, in ``int_response`` order,
+            lowest first. The package cannot check the column order. For ``'mean'``:
+            a mapping from every reference set ID to such an array, all with the
+            same number of rows in the same order.
+        temperature : float, default 1.0
+            Temperature for ``scale_pmfs``, applied after any averaging.
+        epsilon : float, default 0.0
+            Regularization used for the kernel.
+
+        Returns
+        -------
+        numpy.ndarray, shape (n_responses, n_likert_points)
+
+        Raises
+        ------
+        ValueError
+            If a probability array has the wrong shape, negative or non-finite
+            values, or rows that do not sum to one, or if ``'mean'`` input does not
+            cover exactly the reference sets or has arrays with different row counts.
+            Also if temperature is negative or NaN. An invalid epsilon or invalid
+            embeddings raise the same errors as :meth:`get_anchor_kernel`.
+        """
+        if isinstance(reference_set_id, str) and reference_set_id.lower() == "mean":
+            if not isinstance(score_probabilities, Mapping) or set(
+                score_probabilities
+            ) != set(self.reference_matrices):
+                raise ValueError(
+                    "For 'mean', score_probabilities must map every reference set ID "
+                    "to an array of score probabilities."
+                )
+            set_ids = self.available_reference_sets
+        else:
+            if isinstance(score_probabilities, Mapping):
+                raise ValueError(
+                    "Pass a mapping of arrays only with reference_set_id='mean'."
+                )
+            set_ids = [reference_set_id]
+            score_probabilities = {reference_set_id: score_probabilities}
+
+        return self._score_levels(
+            set_ids, score_probabilities.__getitem__, temperature, epsilon
+        )
+
+    def _score_levels(
+        self, set_ids, probabilities_for, temperature, epsilon, *, n_contexts=None
+    ):
+        """Score each answer before the next call can reuse its output buffer."""
+        _validate_temperature(temperature)
+        _validate_epsilon(epsilon)
+        if not set_ids:
+            raise ValueError("At least one reference set is required.")
+
+        total = None
+        for set_id in set_ids:
+            kernel = self.get_anchor_kernel(set_id, epsilon=epsilon)
+            probs = np.asarray(probabilities_for(set_id))
+            if np.iscomplexobj(probs):
+                raise ValueError(
+                    f"Score probabilities for set {set_id!r} must be real."
+                )
+            probs = probs.astype(float, copy=False)
+            if n_contexts is not None and probs.shape != (n_contexts, kernel.shape[0]):
+                raise ValueError(
+                    f"The model returned an array of shape {probs.shape} for set {set_id!r}. "
+                    f"Expected one row per context and one column per level "
+                    f"({n_contexts}, {kernel.shape[0]})."
+                )
+            if probs.ndim != 2 or probs.shape[1] != kernel.shape[0]:
+                raise ValueError(
+                    f"Expected score probabilities of shape (n_responses, {kernel.shape[0]}) "
+                    f"for set {set_id!r}, got {probs.shape}."
+                )
+            if total is not None and probs.shape[0] != total.shape[0]:
+                raise ValueError(
+                    "For 'mean', every set needs the same number of rows of score probabilities."
+                )
+            row_sums = probs.sum(axis=1, keepdims=True)
+            if (
+                not np.all(np.isfinite(probs))
+                or np.any(probs < 0)
+                or not np.allclose(row_sums, 1.0, rtol=0.0, atol=1e-6)
+            ):
+                raise ValueError(
+                    f"Each row of score probabilities for set {set_id!r} must be "
+                    "finite, non-negative and sum to one."
+                )
+            # Remove tolerated rounding error without changing the caller's array.
+            pmfs = (probs / row_sums) @ kernel
+            if total is None:
+                total = pmfs
+            else:
+                total += pmfs
+
+        total /= len(set_ids)
+        if temperature != 1.0:
+            total = compute.scale_pmfs(total, temperature)
+        return total
+
+    def get_decision_model_pmfs(
+        self, reference_set_id, contexts, model, temperature=1.0, epsilon=0.0
+    ):
+        """
+        Ask a decision model for probabilities over the reference sentences, then score them.
+
+        The model is called once per reference set, with every context and a copy
+        of that set's sentences in ``int_response`` order as the levels. The
+        answers are validated and scored as in :meth:`get_score_pmfs`.
+
+        Parameters
+        ----------
+        reference_set_id : str
+            ID of the reference set, or ``'mean'`` to use and average all sets.
+        contexts : iterable
+            One item per respondent. Each model call receives a fresh list
+            containing the same items in the same order.
+        model : DecisionModel
+            The decision model to use.
+        temperature : float, default 1.0
+            Temperature for ``scale_pmfs``, applied after any averaging.
+        epsilon : float, default 0.0
+            Regularization used for the kernel.
+
+        Returns
+        -------
+        numpy.ndarray, shape (len(contexts), n_likert_points)
+
+        Raises
+        ------
+        TypeError
+            If ``model`` has no callable ``score_probabilities`` method or
+            ``contexts`` is a string or bytes.
+        ValueError
+            If the model returns a number of rows other than ``len(contexts)``, or
+            probabilities or settings that :meth:`get_score_pmfs` rejects.
+        """
+        if not isinstance(model, DecisionModel) or not callable(
+            model.score_probabilities
+        ):
+            raise TypeError(
+                "model must implement score_probabilities(contexts, levels)."
+            )
+        if isinstance(contexts, (str, bytes)):
+            raise TypeError("contexts must be a sequence of contexts, not a string.")
+        contexts = list(contexts)
+        mean = isinstance(reference_set_id, str) and reference_set_id.lower() == "mean"
+        set_ids = self.available_reference_sets if mean else [reference_set_id]
+
+        def probabilities_for(set_id):
+            return model.score_probabilities(
+                contexts.copy(), self.reference_sentences[set_id].copy()
+            )
+
+        return self._score_levels(
+            set_ids, probabilities_for, temperature, epsilon, n_contexts=len(contexts)
+        )
 
     def get_survey_response_pmf(self, response_pmfs):
         """
